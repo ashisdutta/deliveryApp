@@ -1,45 +1,63 @@
 import type { Request, Response } from "express";
 import { prisma } from "../lib/prisma.js";
-import { string, success } from "zod";
 import { ItemCategory } from "@prisma/client";
-import { catchall } from "zod/mini";
-
+import { calculateHaversineDistance } from "../lib/priceCalculator.js";
 
 // @desc    Get all open and approved restaurants filtered by city
 // @route   GET /api/customer/restaurants
 export const getAllRestaurants = async (req: Request, res: Response) => {
   try {
-    const { city } = req.query;
+    const { city, lat, lng } = req.query;
 
-    // 🚀 If the city parameter is missing, return an empty array instantly
-    // This prevents out-of-bounds cross-town lookups on initial boot phase
-    if (!city || typeof city !== "string") {
-      return res.status(200).json({ 
-        success: true, 
+    if (!city || typeof city !== "string" || !city.trim()) {
+      return res.status(200).json({
+        success: true,
         restaurants: [],
-        message: "City parameter is missing. Feed restricted."
+        message: "City parameter is missing. Feed restricted.",
       });
     }
+
+    const userLat = typeof lat === "string" ? parseFloat(lat) : NaN;
+    const userLng = typeof lng === "string" ? parseFloat(lng) : NaN;
+    const hasCoords = !Number.isNaN(userLat) && !Number.isNaN(userLng);
 
     const restaurants = await prisma.restaurant.findMany({
       where: {
         isOpen: true,
         isVerified: true,
         status: "APPROVED",
-        // 🚀 FILTER VIA RELATION: Drill directly down into your shared Address table
         address: {
           city: {
             equals: city.trim(),
-            mode: "insensitive", // Case-insensitive: matches "sarupathar", "Sarupathar", or "SARUPATHAR"
+            mode: "insensitive",
           },
         },
       },
       include: {
-        address: true, // Keep including address data so the frontend can display location text/coordinates
+        address: true,
       },
     });
 
-    res.status(200).json({ success: true, restaurants: restaurants });
+    const enriched = restaurants.map((r) => {
+      let distanceKm: number | null = null;
+      if (
+        hasCoords &&
+        r.address?.latitude != null &&
+        r.address?.longitude != null
+      ) {
+        distanceKm = parseFloat(
+          calculateHaversineDistance(
+            userLat,
+            userLng,
+            r.address.latitude,
+            r.address.longitude
+          ).toFixed(1)
+        );
+      }
+      return { ...r, distanceKm };
+    });
+
+    res.status(200).json({ success: true, restaurants: enriched });
   } catch (error: any) {
     console.error("Error inside getAllRestaurants controller:", error);
     res.status(500).json({
@@ -50,20 +68,23 @@ export const getAllRestaurants = async (req: Request, res: Response) => {
   }
 };
 
-// @desc    Get a single restaurant with its categories and available menu items
+// @desc    Get a single verified/approved restaurant with its available menu items
 // @route   GET /api/customer/restaurants/:id
 export const getRestaurantById = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const restaurant = await prisma.restaurant.findUnique({
-      where: { id: String(id) },
+    const restaurant = await prisma.restaurant.findFirst({
+      where: {
+        id: String(id),
+        isVerified: true,
+        status: "APPROVED",
+      },
       include: {
         address: true,
-        // FIX: We are querying 'menuItems' directly instead of going through 'categories'
         menuItems: {
           where: {
             isDeleted: false,
-            isAvailable: true, // Only show available items to customers
+            isAvailable: true,
           },
         },
       },
@@ -86,11 +107,12 @@ export const getRestaurantById = async (req: Request, res: Response) => {
   }
 };
 
-// @desc    Global search for restaurants and menu items
-// @route   GET /api/customer/search?q=burger
+// @desc    Global search for approved, open restaurants and available menu items (optionally city-scoped)
+// @route   GET /api/customer/search?q=burger&city=Guwahati
 export const searchMenu = async (req: Request, res: Response) => {
   try {
-    const searchQuery = req.query.q as string;
+    const searchQuery = (req.query.q as string | undefined)?.trim();
+    const city = (req.query.city as string | undefined)?.trim();
 
     if (!searchQuery) {
       return res
@@ -98,15 +120,27 @@ export const searchMenu = async (req: Request, res: Response) => {
         .json({ success: false, message: "Search query is required" });
     }
 
-    // Run both queries concurrently for better performance
-    const [restaurants, items] = await Promise.all([
+    const restaurantFilter: any = {
+      status: "APPROVED",
+      isVerified: true,
+      isOpen: true,
+      ...(city
+        ? {
+            address: {
+              city: { equals: city, mode: "insensitive" },
+            },
+          }
+        : {}),
+    };
+
+    const [restaurants, rawItems] = await Promise.all([
       prisma.restaurant.findMany({
         where: {
           name: { contains: searchQuery, mode: "insensitive" },
-          status: "APPROVED",
-          isOpen: true,
+          ...restaurantFilter,
         },
-        take: 5,
+        include: { address: true },
+        take: 10,
       }),
       prisma.menuItem.findMany({
         where: {
@@ -116,15 +150,21 @@ export const searchMenu = async (req: Request, res: Response) => {
           ],
           isDeleted: false,
           isAvailable: true,
+          restaurant: restaurantFilter,
         },
         include: {
           restaurant: {
             select: { name: true, id: true },
           },
         },
-        take: 10,
+        take: 15,
       }),
     ]);
+
+    const items = rawItems.map((item) => ({
+      ...item,
+      restaurantName: item.restaurant?.name,
+    }));
 
     res.status(200).json({ success: true, data: { restaurants, items } });
   } catch (error: any) {
@@ -134,15 +174,28 @@ export const searchMenu = async (req: Request, res: Response) => {
   }
 };
 
-// @desc    Get globally popular items for the horizontal scroll
+// @desc    Get popular available items from open, approved restaurants
 // @route   GET /api/customer/popular-items
 export const getPopularItems = async (req: Request, res: Response) => {
   try {
-    // Fetches 10 available items. (In a real app, you'd sort by order count)
+    const city = (req.query.city as string | undefined)?.trim();
+
     const popularItems = await prisma.menuItem.findMany({
       where: {
         isAvailable: true,
         isDeleted: false,
+        restaurant: {
+          isOpen: true,
+          isVerified: true,
+          status: "APPROVED",
+          ...(city
+            ? {
+                address: {
+                  city: { equals: city, mode: "insensitive" },
+                },
+              }
+            : {}),
+        },
       },
       take: 10,
       include: {
@@ -162,14 +215,13 @@ export const getPopularItems = async (req: Request, res: Response) => {
   }
 };
 
+// @desc    Get discovery items filtered by category and active city
+// @route   GET /api/customer/item?category=PIZZA&city=Guwahati
 export const getCategoryItems = async (req: Request, res: Response) => {
-  const { category } = req.query;
+  const { category, city } = req.query;
 
   try {
     const allCategories = Object.values(ItemCategory);
-    let items;
-
-    // 1. If a category query is provided, validate and filter by it
     if (category) {
       const isValid = allCategories.includes(category as ItemCategory);
       if (!isValid) {
@@ -178,19 +230,67 @@ export const getCategoryItems = async (req: Request, res: Response) => {
           message: `Invalid category. Please use one of: ${allCategories.join(", ")}`,
         });
       }
+    }
 
+    const trimmedCity =
+      typeof city === "string" && city.trim().length > 0 ? city.trim() : null;
+
+    let items;
+    if (category && trimmedCity) {
       items = await prisma.$queryRaw`
-        SELECT * FROM "MenuItem"
-        WHERE "category" = ${category}::"ItemCategory"
-        AND "isDeleted" = false
+        SELECT m.*, r.name AS "restaurantName"
+        FROM "MenuItem" m
+        INNER JOIN "Restaurant" r ON m."restaurantId" = r.id
+        INNER JOIN "Address" a ON a."restaurantId" = r.id
+        WHERE m."category" = ${category}::"ItemCategory"
+          AND m."isDeleted" = false
+          AND m."isAvailable" = true
+          AND r."isOpen" = true
+          AND r."isVerified" = true
+          AND r."status" = 'APPROVED'
+          AND LOWER(TRIM(a."city")) = LOWER(${trimmedCity})
         ORDER BY RANDOM()
         LIMIT 20
       `;
-    } else {
-      // 2. If NO category is provided ("All" tab), pull random items globally!
+    } else if (category) {
       items = await prisma.$queryRaw`
-        SELECT * FROM "MenuItem"
-        WHERE "isDeleted" = false
+        SELECT m.*, r.name AS "restaurantName"
+        FROM "MenuItem" m
+        INNER JOIN "Restaurant" r ON m."restaurantId" = r.id
+        WHERE m."category" = ${category}::"ItemCategory"
+          AND m."isDeleted" = false
+          AND m."isAvailable" = true
+          AND r."isOpen" = true
+          AND r."isVerified" = true
+          AND r."status" = 'APPROVED'
+        ORDER BY RANDOM()
+        LIMIT 20
+      `;
+    } else if (trimmedCity) {
+      items = await prisma.$queryRaw`
+        SELECT m.*, r.name AS "restaurantName"
+        FROM "MenuItem" m
+        INNER JOIN "Restaurant" r ON m."restaurantId" = r.id
+        INNER JOIN "Address" a ON a."restaurantId" = r.id
+        WHERE m."isDeleted" = false
+          AND m."isAvailable" = true
+          AND r."isOpen" = true
+          AND r."isVerified" = true
+          AND r."status" = 'APPROVED'
+          AND LOWER(TRIM(a."city")) = LOWER(${trimmedCity})
+        ORDER BY RANDOM()
+        LIMIT 15
+      `;
+    } else {
+      items = await prisma.$queryRaw`
+        SELECT m.*, r.name AS "restaurantName"
+        FROM "MenuItem" m
+        INNER JOIN "Restaurant" r ON m."restaurantId" = r.id
+        WHERE m."isDeleted" = false
+          AND m."isAvailable" = true
+          AND r."isOpen" = true
+          AND r."isVerified" = true
+          AND r."status" = 'APPROVED'
         ORDER BY RANDOM()
         LIMIT 15
       `;
@@ -198,7 +298,7 @@ export const getCategoryItems = async (req: Request, res: Response) => {
 
     return res.status(200).json({
       success: true,
-      items
+      items,
     });
   } catch (error) {
     console.error("Discovery Error:", error);
@@ -206,35 +306,43 @@ export const getCategoryItems = async (req: Request, res: Response) => {
   }
 };
 
-// @desc    Get all menu items for a specific restaurant
+// @desc    Get all available menu items for a specific approved restaurant
 // @route   GET /api/customer/restaurants/:restaurantId/items
 export const getRestaurantMenu = async (req: Request, res: Response) => {
   const { restaurantId } = req.params;
 
   try {
-    // 1. First verify if the restaurant exists and is active
-    const restaurantExists = await prisma.restaurant.findUnique({
-      where: { id: restaurantId as string},
-      select: { id: true, isOpen: true }
+    const restaurant = await prisma.restaurant.findFirst({
+      where: {
+        id: restaurantId as string,
+        isVerified: true,
+        status: "APPROVED",
+      },
+      select: { id: true, name: true, isOpen: true },
     });
 
-    if (!restaurantExists) {
+    if (!restaurant) {
       return res.status(404).json({
         success: false,
         message: "Restaurant not found",
       });
     }
 
-    // 2. Fetch all menu items linked to this restaurantId
-    const items = await prisma.menuItem.findMany({
+    const rawItems = await prisma.menuItem.findMany({
       where: {
         restaurantId: restaurantId as string,
-        isDeleted: false, // Don't show deleted dishes
+        isDeleted: false,
+        isAvailable: true,
       },
       orderBy: {
-        name: "asc", // Alphabetical menu sorting
+        name: "asc",
       },
     });
+
+    const items = rawItems.map((item) => ({
+      ...item,
+      restaurantName: restaurant.name,
+    }));
 
     return res.status(200).json({
       success: true,

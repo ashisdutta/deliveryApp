@@ -1,29 +1,36 @@
 import { type Request, type Response } from "express";
 import jwt from "jsonwebtoken";
 import { prisma } from "../lib/prisma.js";
+import { getJwtSecret } from "../lib/authConfig.js";
 import { sendOtpSchema, verifyOtpSchema } from "../types/types.js";
 
-const JWT_SECRET = process.env.JWT_SECRET!;
+const DEV_OTP = process.env.DEV_OTP || "1234";
 
-// ---  Send OTP ---
+/**
+ * Strips non-digits and extracts the last 10 digits for canonical phone matching.
+ */
+export function sanitizePhone(phone: string): string {
+  return phone.replace(/\D/g, "").slice(-10);
+}
+
 export const sendOtp = async (req: Request, res: Response) => {
   const validation = sendOtpSchema.safeParse(req.body);
   if (!validation.success) {
     return res.status(400).json({ message: "Invalid phone number" });
   }
 
-  const { phone } = validation.data;
+  const sanitizedPhone = sanitizePhone(validation.data.phone);
+  if (sanitizedPhone.length !== 10) {
+    return res.status(400).json({ message: "Invalid phone number format. Please provide a 10-digit number." });
+  }
 
   try {
-    // TODO: Integrate your actual SMS provider here (Twilio, AWS SNS, Fast2SMS)
-    // Example: await twilioClient.verify.v2.services(serviceSid).verifications.create({ to: phone, channel: 'sms' });
-
-    // For development, we will mock the OTP sending
-    console.log(`[MOCK SMS] OTP sent to ${phone}: 123456`);
+    // TODO: Integrate separate WhatsApp OTP service here
+    console.log(`[MOCK WHATSAPP OTP] OTP sent to ${sanitizedPhone}: ${DEV_OTP}`);
 
     return res.status(200).json({
       message: "OTP sent successfully",
-      phone: phone,
+      phone: sanitizedPhone,
     });
   } catch (error) {
     console.error("Send OTP Error:", error);
@@ -31,35 +38,37 @@ export const sendOtp = async (req: Request, res: Response) => {
   }
 };
 
-
-// --- Verify OTP & Authenticate ---
 export const verifyOtp = async (req: Request, res: Response) => {
-  const { phone, otp } = req.body; 
-
-  if (!phone || !otp) {
-    return res.status(400).json({ message: "Phone and OTP parameters are required" });
+  const validation = verifyOtpSchema.safeParse(req.body);
+  if (!validation.success) {
+    return res.status(400).json({
+      message: validation.error.issues[0]?.message || "Phone and valid 4-digit OTP are required",
+    });
   }
 
+  const { phone, otp } = validation.data;
+
   try {
-    // 🚀 PRODUCTION SANITIZATION LOGIC:
-    // Extract the last 10 digits of the string to strip out country codes like '+91' or '0'
-    // Ensures '9876543210' and '+919876543210' resolve to the exact same database record!
-    const sanitizedPhone = phone.replace(/\D/g, "").slice(-10);
+    const sanitizedPhone = sanitizePhone(phone);
 
     if (sanitizedPhone.length !== 10) {
-      return res.status(400).json({ message: "Invalid phone number format. Please provide a 10-digit number." });
+      return res.status(400).json({
+        message: "Invalid phone number format. Please provide a 10-digit number.",
+      });
     }
 
-    // Development Mock Check: Always bypasses if code matches 1234
-    if (otp !== "1234") {
+    // Development Mock Check (until WhatsApp OTP service is integrated)
+    if (otp !== DEV_OTP) {
       return res.status(401).json({ message: "Invalid or expired OTP" });
     }
 
-    // 1. Fetch user matching their sanitized phone and load their array relation models
+    // 1. Fetch user matching their sanitized phone and load active (non-deleted) addresses
     let user = await prisma.user.findUnique({
       where: { phone: sanitizedPhone },
       include: {
-        addresses: true, // Satisfies your schema relation property
+        addresses: {
+          where: { isDeleted: false },
+        },
       },
     });
 
@@ -73,7 +82,9 @@ export const verifyOtp = async (req: Request, res: Response) => {
           role: "CUSTOMER",
         },
         include: {
-          addresses: true, // Keeps typing uniform for the payload down under
+          addresses: {
+            where: { isDeleted: false },
+          },
         },
       });
       isNewUser = true;
@@ -82,36 +93,34 @@ export const verifyOtp = async (req: Request, res: Response) => {
     // 3. Generate secure application access session parameters
     const token = jwt.sign(
       { userId: user.id, role: user.role },
-      JWT_SECRET,
-      { expiresIn: "30d" } // Mobile sessions usually last longer
+      getJwtSecret(),
+      { expiresIn: "30d" }
     );
 
-    // 4. Verification Check: Profile is complete only if they have assigned a Name 
-    // AND they have created at least 1 index entry inside your Address table setup
+    // 4. Verification Check: Profile is complete only if they have assigned a Name
+    // AND they have at least 1 active (non-deleted) Address entry
     const hasSavedAddress = user.addresses && user.addresses.length > 0;
-    const isProfileComplete = !!(user.name && hasSavedAddress);
+    const isProfileComplete = !!(user.name && user.name.trim().length > 0 && hasSavedAddress);
 
-    // 5. Send payload back to your Expo application frontend
+    // 5. Send payload back to Expo application frontend
     return res.status(200).json({
       message: isNewUser ? "Account created successfully" : "Logged in successfully",
-      isNewUser: isNewUser,
+      isNewUser,
       user: {
         id: user.id,
         phone: user.phone,
         name: user.name,
         role: user.role,
-        isProfileComplete: isProfileComplete, // Frontend reads this flag to control routing path directions
+        isProfileComplete,
       },
-      token: token,
+      token,
     });
   } catch (error) {
     console.error("Verify OTP Pipeline Crash:", error);
     return res.status(500).json({ message: "Internal server error" });
   }
 };
-// --- Logout ---
-export const logout = (req: Request, res: Response) => {
-  // In a pure JWT mobile setup, logout is handled client-side by deleting the token from SecureStore.
-  // The backend just sends a success response.
+
+export const logout = (_req: Request, res: Response) => {
   res.json({ message: "Logged out successfully" });
 };

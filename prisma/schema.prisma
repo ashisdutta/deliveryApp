@@ -87,6 +87,7 @@ model MenuItem {
   description  String?
   price        Float
   isAvailable  Boolean     @default(true)
+  isVeg        Boolean     @default(true)
   imageUrl     String?
   isDeleted Boolean @default(false)
   category     ItemCategory @default(OTHERS)
@@ -113,7 +114,8 @@ model Order {
   taxAmount        Float       // GST amount
   deliveryFee      Float
   totalAmount      Float 
-  paymentStatus     String   @default("PENDING") // PENDING, PAID, FAILED
+  paymentMethod     String   @default("ONLINE") // ONLINE, COD
+  paymentStatus     String   @default("PENDING") // PENDING, PAID, FAILED, COD_PENDING, REFUNDED
   razorpayOrderId   String?
   razorpayPaymentId String?
   items            OrderItem[]
@@ -125,13 +127,14 @@ model Order {
 }
 
 model OrderItem {
-  id         String   @id @default(uuid())
-  orderId    String
-  order      Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  menuItemId String
-  menuItem   MenuItem @relation(fields: [menuItemId], references: [id])
-  quantity   Int
-  priceAtBuy Float    // Records the item's price at the exact moment of purchase
+  id           String   @id @default(uuid())
+  orderId      String
+  order        Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  menuItemId   String
+  menuItem     MenuItem @relation(fields: [menuItemId], references: [id])
+  quantity     Int
+  priceAtBuy   Float    // Records the item's price at the exact moment of purchase
+  instructions String?
   @@index([orderId])
 }
 

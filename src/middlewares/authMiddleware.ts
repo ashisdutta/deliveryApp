@@ -1,8 +1,7 @@
 import { type Request, type Response, type NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import { type JwtPayload } from "../types/definitions.js";
-
-const JWT_SECRET = process.env.JWT_SECRET || "super-secret-key";
+import { getJwtSecret } from "../lib/authConfig.js";
 
 export const protect = (req: Request, res: Response, next: NextFunction) => {
   let token;
@@ -22,7 +21,7 @@ export const protect = (req: Request, res: Response, next: NextFunction) => {
 
   try {
     // Verify token
-    const decoded = jwt.verify(token, JWT_SECRET) as JwtPayload;
+    const decoded = jwt.verify(token, getJwtSecret()) as JwtPayload;
 
     // Attach user info to request object
     req.user = decoded;

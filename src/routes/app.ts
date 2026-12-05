@@ -9,6 +9,10 @@ import uploadRouter from "./uploadRoutes.js";
 
 const router = express.Router();
 
+router.get("/health", (_req, res) => {
+  res.status(200).json({ status: "ok", timestamp: new Date().toISOString() });
+});
+
 router.use("/auth", authRouter);
 router.use("/user", userRouter);
 router.use("/restaurant", resturentRouter);

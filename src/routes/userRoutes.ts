@@ -7,6 +7,7 @@ import {
   getMyAddresses,
   getUserProfile,
   setActiveAddress,
+  updateAddress,
   updateUser,
 } from "../controllers/userController.js";
 
@@ -16,6 +17,7 @@ const router = Router();
 router.use(protect);
 
 router.post("/address", protect, addAddress);
+router.patch("/address/:id", protect, updateAddress);
 router.delete("/address/:id", protect, deleteAddress);
 
 router.get("/me", protect, getUserProfile);

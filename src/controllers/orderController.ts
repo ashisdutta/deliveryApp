@@ -6,11 +6,67 @@ import { OrderStatus } from "@prisma/client";
 import Razorpay from "razorpay";
 import crypto from "crypto";
 
-// Initialize Razorpay Instance
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID!,
-  key_secret: process.env.RAZORPAY_KEY_SECRET!,
-});
+let razorpayInstance: Razorpay | null = null;
+
+function getRazorpay(): Razorpay {
+  const keyId = process.env.RAZORPAY_KEY_ID;
+  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+  if (!keyId || !keySecret) {
+    throw new Error("Razorpay credentials are not configured.");
+  }
+  if (!razorpayInstance) {
+    razorpayInstance = new Razorpay({
+      key_id: keyId,
+      key_secret: keySecret,
+    });
+  }
+  return razorpayInstance;
+}
+
+const PAID_OR_COD_FILTER = {
+  OR: [
+    { paymentMethod: "COD" },
+    { paymentStatus: { in: ["PAID", "REFUNDED", "REFUND_PENDING"] } },
+  ],
+};
+
+const ALLOWED_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
+  [OrderStatus.PENDING]: [
+    OrderStatus.ACCEPTED,
+    OrderStatus.PREPARING,
+    OrderStatus.CANCELLED,
+  ],
+  [OrderStatus.ACCEPTED]: [OrderStatus.PREPARING, OrderStatus.CANCELLED],
+  [OrderStatus.PREPARING]: [
+    OrderStatus.OUT_FOR_DELIVERY,
+    OrderStatus.CANCELLED,
+  ],
+  [OrderStatus.OUT_FOR_DELIVERY]: [OrderStatus.DELIVERED],
+  [OrderStatus.DELIVERED]: [],
+  [OrderStatus.CANCELLED]: [],
+};
+
+async function attemptRefundIfPaid(order: {
+  id: string;
+  paymentMethod: string;
+  paymentStatus: string;
+  razorpayPaymentId: string | null;
+}): Promise<string> {
+  if (
+    order.paymentMethod === "ONLINE" &&
+    order.paymentStatus === "PAID" &&
+    order.razorpayPaymentId
+  ) {
+    try {
+      await getRazorpay().payments.refund(order.razorpayPaymentId, {});
+      return "REFUNDED";
+    } catch (refundErr) {
+      console.error("Razorpay refund failed, marking REFUND_PENDING:", refundErr);
+      return "REFUND_PENDING";
+    }
+  }
+  return order.paymentStatus;
+}
 
 export const placeOrder = async (req: Request, res: Response) => {
   const result = orderSchema.safeParse(req.body);
@@ -20,7 +76,7 @@ export const placeOrder = async (req: Request, res: Response) => {
       errors: result.error.issues,
     });
   }
-  const { restaurantId, items, addressId } = result.data;
+  const { restaurantId, items, addressId, paymentMethod } = result.data;
   const userId = req.user?.userId;
   if (!userId) {
     return res.status(401).json({ message: "Unauthorized" });
@@ -34,9 +90,44 @@ export const placeOrder = async (req: Request, res: Response) => {
       discountAmount,
       totalAmount,
       orderItems,
-    } = await priceCalculator(restaurantId, items, addressId);
+    } = await priceCalculator(restaurantId, items, addressId, userId);
 
-    // 1. Create the Order in your Database first
+    if (paymentMethod === "COD") {
+      const newOrder = await prisma.order.create({
+        data: {
+          userId,
+          restaurantId,
+          subTotal,
+          discountAmount,
+          taxAmount,
+          addressId,
+          deliveryFee,
+          totalAmount,
+          paymentMethod: "COD",
+          paymentStatus: "COD_PENDING",
+          items: {
+            create: orderItems,
+          },
+        },
+        include: { items: true },
+      });
+
+      return res.status(201).json({
+        message: "Order placed successfully",
+        order: newOrder,
+        paymentDetails: null,
+      });
+    }
+
+    // Create Razorpay order BEFORE persisting DB order so gateway errors leave no orphan rows
+    const razorpayOptions = {
+      amount: Math.round(totalAmount * 100),
+      currency: "INR",
+      receipt: `rcpt_${Date.now()}_${userId.slice(0, 6)}`,
+    };
+
+    const razorpayOrder = await getRazorpay().orders.create(razorpayOptions);
+
     const newOrder = await prisma.order.create({
       data: {
         userId,
@@ -47,7 +138,9 @@ export const placeOrder = async (req: Request, res: Response) => {
         addressId,
         deliveryFee,
         totalAmount,
-        paymentStatus: "PENDING", // Ensure this exists in your Prisma schema
+        paymentMethod: "ONLINE",
+        paymentStatus: "PENDING",
+        razorpayOrderId: razorpayOrder.id,
         items: {
           create: orderItems,
         },
@@ -55,24 +148,8 @@ export const placeOrder = async (req: Request, res: Response) => {
       include: { items: true },
     });
 
-    // 2. Create the secure order token on Razorpay's servers
-    const razorpayOptions = {
-      amount: Math.round(totalAmount * 100), // Razorpay requires subunits (paise)
-      currency: "INR",
-      receipt: `receipt_${newOrder.id.slice(0, 10)}`,
-    };
-
-    const razorpayOrder = await razorpay.orders.create(razorpayOptions);
-
-    // 3. Attach the Razorpay Order ID to your database record
-    await prisma.order.update({
-      where: { id: newOrder.id },
-      data: { razorpayOrderId: razorpayOrder.id },
-    });
-
-    // 4. Send everything the frontend needs to open the payment modal
     return res.status(201).json({
-      message: "Order placed successfully",
+      message: "Order initialized successfully",
       order: newOrder,
       paymentDetails: {
         razorpayOrderId: razorpayOrder.id,
@@ -84,6 +161,43 @@ export const placeOrder = async (req: Request, res: Response) => {
     if (error instanceof Error) {
       return res.status(400).json({ message: error.message });
     }
+    return res.status(500).json({ message: "Internal server error" });
+  }
+};
+
+// @desc    Mark an abandoned/failed online payment order as FAILED/CANCELLED
+// @route   POST /api/order/:id/payment-failed
+export const markPaymentFailed = async (req: Request, res: Response) => {
+  const userId = req.user?.userId;
+  const orderId = req.params.id as string;
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+  try {
+    const order = await prisma.order.findFirst({
+      where: { id: orderId, userId },
+    });
+
+    if (!order) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+
+    if (order.paymentMethod !== "ONLINE" || order.paymentStatus === "PAID") {
+      return res
+        .status(400)
+        .json({ message: "Cannot mark this order payment as failed" });
+    }
+
+    await prisma.order.update({
+      where: { id: order.id },
+      data: {
+        paymentStatus: "FAILED",
+        status: OrderStatus.CANCELLED,
+      },
+    });
+
+    return res.status(200).json({ success: true, message: "Order marked failed" });
+  } catch (error) {
+    console.error("Mark Payment Failed Error:", error);
     return res.status(500).json({ message: "Internal server error" });
   }
 };
@@ -102,34 +216,78 @@ export const verifyPayment = async (req: Request, res: Response) => {
       database_order_id,
     } = req.body;
 
-    // 1. Recreate the cryptographic signature
-    const sign = razorpay_order_id + "|" + razorpay_payment_id;
+    if (
+      !razorpay_order_id ||
+      !razorpay_payment_id ||
+      !razorpay_signature ||
+      !database_order_id
+    ) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Missing payment verification fields" });
+    }
+
+    const order = await prisma.order.findFirst({
+      where: { id: database_order_id, userId },
+    });
+
+    if (!order) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Order not found" });
+    }
+
+    if (order.razorpayOrderId !== razorpay_order_id) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Razorpay order ID mismatch" });
+    }
+
+    if (order.paymentStatus === "PAID") {
+      return res
+        .status(200)
+        .json({ success: true, message: "Payment already verified" });
+    }
+
+    const secret = process.env.RAZORPAY_KEY_SECRET;
+    if (!secret) {
+      return res
+        .status(500)
+        .json({ success: false, message: "Razorpay secret not configured" });
+    }
+
+    const sign = `${razorpay_order_id}|${razorpay_payment_id}`;
     const expectedSign = crypto
-      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET!)
-      .update(sign.toString())
+      .createHmac("sha256", secret)
+      .update(sign)
       .digest("hex");
 
-    // 2. Verify and securely update the database
-    if (razorpay_signature === expectedSign) {
+    const sigBuffer = Buffer.from(String(razorpay_signature), "utf8");
+    const expectedBuffer = Buffer.from(expectedSign, "utf8");
+
+    if (
+      sigBuffer.length === expectedBuffer.length &&
+      crypto.timingSafeEqual(sigBuffer, expectedBuffer)
+    ) {
       await prisma.order.update({
-        where: { id: database_order_id },
+        where: { id: order.id },
         data: {
           paymentStatus: "PAID",
           razorpayPaymentId: razorpay_payment_id,
-          status: OrderStatus.ACCEPTED,
-          // Optional: can auto-update the overall OrderStatus to "ACCEPTED" here too
+          status: OrderStatus.PENDING,
         },
       });
 
       return res
         .status(200)
         .json({ success: true, message: "Payment verified successfully" });
-    } else {
-      return res
-        .status(400)
-        .json({ success: false, message: "Invalid payment signature" });
     }
+
+    return res
+      .status(400)
+      .json({ success: false, message: "Invalid payment signature" });
   } catch (error) {
+    console.error("Verify Payment Error:", error);
     return res.status(500).json({ message: "Payment verification failed" });
   }
 };
@@ -143,16 +301,15 @@ export const orderHistory = async (req: Request, res: Response) => {
   try {
     const orders = await prisma.order.findMany({
       where: {
-        userId: userId,
+        userId,
+        ...PAID_OR_COD_FILTER,
       },
       include: { items: true },
+      orderBy: { createdAt: "desc" },
     });
 
-    if (orders.length === 0) {
-      return res.status(404).json({ message: "your order history is empty" });
-    }
     return res.status(200).json({
-      orders: orders,
+      orders,
     });
   } catch (error) {
     if (error instanceof Error) {
@@ -176,12 +333,20 @@ export const getOrderDetails = async (req: Request, res: Response) => {
         id: orderId,
         userId,
       },
-      include: { items: true },
+      include: {
+        restaurant: { select: { id: true, name: true, imageUrl: true } },
+        address: true,
+        items: {
+          include: {
+            menuItem: { select: { name: true, imageUrl: true, isVeg: true } },
+          },
+        },
+      },
     });
 
     if (!orderDetails) {
-      return res.status(411).json({
-        message: "order doesn't exits",
+      return res.status(404).json({
+        message: "Order not found",
       });
     }
     return res.status(200).json({
@@ -229,9 +394,14 @@ export const cancelOrder = async (req: Request, res: Response) => {
       });
     }
 
+    const nextPaymentStatus = await attemptRefundIfPaid(orderInDB);
+
     const cancelledOrder = await prisma.order.update({
       where: { id: orderId },
-      data: { status: OrderStatus.CANCELLED },
+      data: {
+        status: OrderStatus.CANCELLED,
+        paymentStatus: nextPaymentStatus,
+      },
     });
 
     return res.status(200).json({
@@ -246,29 +416,34 @@ export const cancelOrder = async (req: Request, res: Response) => {
   }
 };
 
-// @desc    Get all orders for a specific restaurant (Owner Dashboard)
-// @route   GET /api/orders/restaurant/:restaurantId
+// @desc    Get all orders for a specific restaurant (Owner / Super Admin)
+// @route   GET /api/order/restaurant/:restaurantId
 export const getRestaurantOrders = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
+  const userRole = req.user?.role;
   const restaurantId = req.params.restaurantId as string;
 
   if (!userId) return res.status(401).json({ message: "Unauthorized" });
 
   try {
-    // 1. Verify ownership
     const restaurant = await prisma.restaurant.findUnique({
       where: { id: restaurantId },
     });
 
-    if (!restaurant || restaurant.ownerId !== userId) {
+    if (
+      !restaurant ||
+      (restaurant.ownerId !== userId && userRole !== "SUPER_ADMIN")
+    ) {
       return res
         .status(403)
         .json({ message: "You do not own this restaurant" });
     }
 
-    // 2. Fetch orders (Include user details so the restaurant knows who ordered)
     const orders = await prisma.order.findMany({
-      where: { restaurantId },
+      where: {
+        restaurantId,
+        ...PAID_OR_COD_FILTER,
+      },
       orderBy: { createdAt: "desc" },
       include: {
         items: {
@@ -295,6 +470,7 @@ export const getRestaurantOrders = async (req: Request, res: Response) => {
 // @route   GET /api/order/restaurant/:restaurantId/dashboard
 export const getDashboardStats = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
+  const userRole = req.user?.role;
   const restaurantId = req.params.restaurantId as string;
 
   if (!userId) return res.status(401).json({ message: "Unauthorized" });
@@ -303,21 +479,23 @@ export const getDashboardStats = async (req: Request, res: Response) => {
     const restaurant = await prisma.restaurant.findUnique({
       where: { id: restaurantId },
     });
-    if (!restaurant || restaurant.ownerId !== userId) {
+    if (
+      !restaurant ||
+      (restaurant.ownerId !== userId && userRole !== "SUPER_ADMIN")
+    ) {
       return res
         .status(403)
         .json({ message: "You do not own this restaurant" });
     }
 
-    // Get the start of today (Midnight)
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
 
-    // Fetch only orders created today
     const todaysOrders = await prisma.order.findMany({
       where: {
         restaurantId,
         createdAt: { gte: startOfToday },
+        ...PAID_OR_COD_FILTER,
       },
       include: {
         user: { select: { name: true } },
@@ -327,7 +505,6 @@ export const getDashboardStats = async (req: Request, res: Response) => {
       orderBy: { createdAt: "desc" },
     });
 
-    // Calculate revenue (excluding cancelled orders)
     const validOrders = todaysOrders.filter((o) => o.status !== "CANCELLED");
     const todayRevenue = validOrders.reduce(
       (sum, order) => sum + order.totalAmount,
@@ -337,37 +514,39 @@ export const getDashboardStats = async (req: Request, res: Response) => {
     return res.status(200).json({
       success: true,
       todayOrderCount: todaysOrders.length,
-      todayRevenue: todayRevenue,
-      todaysOrders: todaysOrders,
+      todayRevenue,
+      todaysOrders,
     });
   } catch (error) {
     return res.status(500).json({ message: "Failed to fetch dashboard stats" });
   }
 };
 
-// @desc    Update the status of an order (Owner Action)
-// @route   PATCH /api/orders/:id/status
+// @desc    Update the status of an order (Owner / Super Admin)
+// @route   PATCH /api/order/:id/status
 export const updateOrderStatus = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
+  const userRole = req.user?.role;
   const orderId = req.params.id as string;
-  const { status } = req.body; // e.g., "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY"
+  const { status } = req.body;
 
   if (!userId) return res.status(401).json({ message: "Unauthorized" });
 
   try {
-    // 1. Ensure the order belongs to a restaurant this user owns
     const order = await prisma.order.findUnique({
       where: { id: orderId },
       include: { restaurant: true },
     });
 
-    if (!order || order.restaurant.ownerId !== userId) {
+    if (
+      !order ||
+      (order.restaurant.ownerId !== userId && userRole !== "SUPER_ADMIN")
+    ) {
       return res
         .status(403)
         .json({ message: "Order not found or unauthorized" });
     }
 
-    // 2. Validate the status against the Prisma Enum
     const validStatuses = Object.values(OrderStatus);
     if (!validStatuses.includes(status)) {
       return res.status(400).json({
@@ -375,10 +554,34 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
       });
     }
 
-    // 3. Update the order
+    if (
+      order.paymentMethod === "ONLINE" &&
+      order.paymentStatus !== "PAID" &&
+      status !== OrderStatus.CANCELLED
+    ) {
+      return res.status(400).json({
+        message: "Cannot advance an order before online payment is completed",
+      });
+    }
+
+    const allowedNext = ALLOWED_TRANSITIONS[order.status] ?? [];
+    if (!allowedNext.includes(status as OrderStatus)) {
+      return res.status(400).json({
+        message: `Invalid status transition from ${order.status} to ${status}`,
+      });
+    }
+
+    const nextPaymentStatus =
+      status === OrderStatus.CANCELLED
+        ? await attemptRefundIfPaid(order)
+        : order.paymentStatus;
+
     const updatedOrder = await prisma.order.update({
       where: { id: orderId },
-      data: { status },
+      data: {
+        status,
+        paymentStatus: nextPaymentStatus,
+      },
     });
 
     return res.status(200).json({
@@ -391,7 +594,7 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
 };
 
 // @desc    Get paginated orders for the logged-in customer filtered by type
-// @route   GET /api/order//customer-order
+// @route   GET /api/order/customer-order
 export const getCustomerOrders = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
 
@@ -400,40 +603,40 @@ export const getCustomerOrders = async (req: Request, res: Response) => {
   }
 
   try {
-    // 1. Extract query parameter strings and configure safe defaults
     const type =
       (req.query.type as string) === "ongoing" ? "ongoing" : "history";
     const page = parseInt(req.query.page as string) || 1;
     const limit = parseInt(req.query.limit as string) || 10;
     const skip = (page - 1) * limit;
 
-    // 2. Build conditional where block based on your active schema enums
     const statusQuery =
       type === "ongoing"
         ? { notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED] }
         : { in: [OrderStatus.DELIVERED, OrderStatus.CANCELLED] };
 
-    // 3. Query limited batch rows from your database
+    const whereClause = {
+      userId,
+      status: statusQuery,
+      ...PAID_OR_COD_FILTER,
+    };
+
     const dbOrders = await prisma.order.findMany({
-      where: {
-        userId: userId,
-        status: statusQuery,
-      },
+      where: whereClause,
       include: {
         restaurant: { select: { name: true } },
-        items: true,
+        items: {
+          include: {
+            menuItem: { select: { name: true } },
+          },
+        },
       },
       orderBy: { createdAt: "desc" },
-      skip: skip,
+      skip,
       take: limit,
     });
 
-    // 4. Get total count to inform the frontend if there are more items to load
     const totalCount = await prisma.order.count({
-      where: {
-        userId: userId,
-        status: statusQuery,
-      },
+      where: whereClause,
     });
 
     const hasMore = skip + dbOrders.length < totalCount;
@@ -447,15 +650,28 @@ export const getCustomerOrders = async (req: Request, res: Response) => {
       statusDisplay =
         statusDisplay.charAt(0) + statusDisplay.slice(1).toLowerCase();
 
+      const itemNamesString = order.items
+        .map((item: any) => `${item.quantity}x ${item.menuItem?.name || "Item"}`)
+        .join(", ");
+
+      const totalUnitCount = order.items.reduce(
+        (sum: number, item: any) => sum + Number(item.quantity || 0),
+        0
+      );
+
       return {
         id: `#${order.id.slice(-6).toUpperCase()}`,
         rawId: order.id,
         restaurant: order.restaurant?.name || "Partner Kitchen",
         status: statusDisplay,
         rawStatus: order.status,
-        isOngoing: isOngoing,
+        isOngoing,
         total: order.totalAmount,
-        items: order.items.length || 1,
+        paymentMethod: order.paymentMethod,
+        paymentStatus: order.paymentStatus,
+        items: totalUnitCount || 1,
+        itemNames: itemNamesString,
+        createdAt: order.createdAt.toISOString(),
         date: new Date(order.createdAt).toLocaleDateString("en-IN", {
           day: "numeric",
           month: "short",
@@ -489,13 +705,17 @@ export const calculateOrderPrice = async (req: Request, res: Response) => {
   }
 
   const { restaurantId, items, addressId } = result.data;
+  const userId = req.user?.userId;
+  if (!userId) {
+    return res.status(401).json({ message: "Unauthorized" });
+  }
 
   try {
-    // Run the exact same calculator you use for placeOrder
     const priceBreakdown = await priceCalculator(
       restaurantId,
       items,
-      addressId
+      addressId,
+      userId
     );
 
     return res.status(200).json({

@@ -1,6 +1,11 @@
 import { type Request, type Response } from "express";
 import { prisma } from "../lib/prisma.js";
-import { createRestaurantSchema, addItemSchema } from "../types/types.js";
+import {
+  createRestaurantSchema,
+  addItemSchema,
+  updateItemSchema,
+  restaurantApprovalSchema,
+} from "../types/types.js";
 import { ItemCategory } from "@prisma/client";
 
 export const addRestaurant = async (req: Request, res: Response) => {
@@ -13,7 +18,7 @@ export const addRestaurant = async (req: Request, res: Response) => {
   const result = createRestaurantSchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({
-      message: "Invalid inputs",
+      message: result.error.issues[0]?.message || "Invalid inputs",
       errors: result.error.issues,
     });
   }
@@ -40,9 +45,9 @@ export const addRestaurant = async (req: Request, res: Response) => {
         address: {
           create: {
             street,
-            city,
-            state,
-            zipCode,
+            city: city.trim(),
+            state: state.trim(),
+            zipCode: zipCode.trim(),
             latitude,
             longitude,
           },
@@ -66,6 +71,7 @@ export const addRestaurant = async (req: Request, res: Response) => {
 
 export const addItem = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
+  const userRole = req.user?.role;
 
   if (!userId) {
     return res.status(401).json({ message: "Unauthorized" });
@@ -74,7 +80,7 @@ export const addItem = async (req: Request, res: Response) => {
   const result = addItemSchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({
-      message: "Invalid inputs",
+      message: result.error.issues[0]?.message || "Invalid inputs",
       errors: result.error.issues,
     });
   }
@@ -86,17 +92,18 @@ export const addItem = async (req: Request, res: Response) => {
     category,
     restaurantId,
     isAvailable,
+    isVeg,
   } = result.data;
 
   try {
-    const restaurant = await prisma.restaurant.findFirst({
-      where: {
-        id: restaurantId,
-        ownerId: userId,
-      },
+    const restaurant = await prisma.restaurant.findUnique({
+      where: { id: restaurantId },
     });
 
-    if (!restaurant) {
+    if (
+      !restaurant ||
+      (restaurant.ownerId !== userId && userRole !== "SUPER_ADMIN")
+    ) {
       return res
         .status(403)
         .json({ message: "You do not own this restaurant" });
@@ -111,6 +118,7 @@ export const addItem = async (req: Request, res: Response) => {
         category,
         restaurantId,
         isAvailable,
+        isVeg,
       },
     });
 
@@ -127,23 +135,37 @@ export const addItem = async (req: Request, res: Response) => {
 
 export const deleteItem = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
-  const itemId = req.params.id;
+  const userRole = req.user?.role;
+  const itemId = req.params.id as string;
   if (!userId) {
     return res.status(401).json({ message: "Unauthorized" });
   }
 
   try {
-    const deleteOperation = await prisma.menuItem.deleteMany({
-      where: {
-        id: itemId as string,
-        restaurant: {
-          ownerId: userId,
-        },
-      },
+    const existingItem = await prisma.menuItem.findFirst({
+      where: { id: itemId, isDeleted: false },
+      include: { restaurant: true },
     });
-    return res
-      .status(200)
-      .json({ message: " Item deleted successfully", deleteOperation });
+
+    if (!existingItem) {
+      return res.status(404).json({ message: "Item not found" });
+    }
+
+    if (
+      existingItem.restaurant.ownerId !== userId &&
+      userRole !== "SUPER_ADMIN"
+    ) {
+      return res
+        .status(403)
+        .json({ message: "You do not have permission to delete this item" });
+    }
+
+    await prisma.menuItem.update({
+      where: { id: itemId },
+      data: { isDeleted: true, isAvailable: false },
+    });
+
+    return res.status(200).json({ message: "Item deleted successfully" });
   } catch (error) {
     return res.status(500).json({ message: "Failed to delete Item" });
   }
@@ -151,7 +173,7 @@ export const deleteItem = async (req: Request, res: Response) => {
 
 /**
  * Fetches all menu items for a specific restaurant.
- * Route: GET /api/restaurants/:id/items
+ * Route: GET /api/restaurant/:id/items
  * Optional Query: ?category=PIZZA
  */
 export const itemList = async (req: Request, res: Response) => {
@@ -160,23 +182,16 @@ export const itemList = async (req: Request, res: Response) => {
     return res.status(401).json({ message: "Unauthorized" });
   }
 
-  // 2. Extract parameters
-  // 'id' comes from the route path /:id/items
   const restaurantId = req.params.id;
-  // 'category' comes from the search query ?category=BIRYANI
   const categoryQuery = req.query.category as string | undefined;
 
   try {
-    // 3. Build the dynamic filter object
-    // This is the 'whereClause' you were trying to build
     const filter: any = {
       restaurantId: restaurantId,
-      isDeleted: false, // Only show items that are active
+      isDeleted: false,
     };
 
-    // 4. Validate and add Category filter if provided
     if (categoryQuery) {
-      // Check if the query matches our Prisma Enum to avoid DB errors
       const isValidCategory = Object.values(ItemCategory).includes(
         categoryQuery as ItemCategory
       );
@@ -192,15 +207,13 @@ export const itemList = async (req: Request, res: Response) => {
       }
     }
 
-    // 5. Execute the query
     const items = await prisma.menuItem.findMany({
-      where: filter, // Use the object directly here
+      where: filter,
       orderBy: {
-        name: "asc", // Sort alphabetically
+        name: "asc",
       },
     });
 
-    // 6. Return response
     return res.status(200).json({
       success: true,
       count: items.length,
@@ -214,9 +227,10 @@ export const itemList = async (req: Request, res: Response) => {
 };
 
 // @desc    Toggle Restaurant Open/Close status
-// @route   PATCH /api/restaurants/:id/toggle-status
+// @route   PATCH /api/restaurant/:id/toggle-status
 export const toggleRestaurantStatus = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
+  const userRole = req.user?.role;
   const restaurantId = req.params.id as string;
 
   if (!userId) return res.status(401).json({ message: "Unauthorized" });
@@ -226,7 +240,10 @@ export const toggleRestaurantStatus = async (req: Request, res: Response) => {
       where: { id: restaurantId },
     });
 
-    if (!restaurant || restaurant.ownerId !== userId) {
+    if (
+      !restaurant ||
+      (restaurant.ownerId !== userId && userRole !== "SUPER_ADMIN")
+    ) {
       return res
         .status(403)
         .json({ message: "You do not own this restaurant" });
@@ -251,34 +268,46 @@ export const toggleRestaurantStatus = async (req: Request, res: Response) => {
 };
 
 // @desc    Update a Menu Item (Price, Stock, Details)
-// @route   PATCH /api/restaurants/item/:id
+// @route   PATCH /api/restaurant/item/:id
 export const updateItem = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
+  const userRole = req.user?.role;
   const itemId = req.params.id as string;
-  const { price, isAvailable, name, description, imageUrl, category } =
-    req.body;
 
   if (!userId) return res.status(401).json({ message: "Unauthorized" });
 
+  const validation = updateItemSchema.safeParse(req.body);
+  if (!validation.success) {
+    return res.status(400).json({
+      message: validation.error.issues[0]?.message || "Invalid item data",
+      errors: validation.error.issues,
+    });
+  }
+
+  const { price, isAvailable, isVeg, name, description, imageUrl, category } =
+    validation.data;
+
   try {
-    // 1. Verify the item belongs to a restaurant owned by the user
-    const existingItem = await prisma.menuItem.findUnique({
-      where: { id: itemId },
+    const existingItem = await prisma.menuItem.findFirst({
+      where: { id: itemId, isDeleted: false },
       include: { restaurant: true },
     });
 
-    if (!existingItem || existingItem.restaurant.ownerId !== userId) {
+    if (
+      !existingItem ||
+      (existingItem.restaurant.ownerId !== userId && userRole !== "SUPER_ADMIN")
+    ) {
       return res
         .status(403)
         .json({ message: "Item not found or you don't have permission" });
     }
 
-    // 2. Update the item
     const updatedItem = await prisma.menuItem.update({
       where: { id: itemId },
       data: {
         ...(price !== undefined && { price }),
         ...(isAvailable !== undefined && { isAvailable }),
+        ...(isVeg !== undefined && { isVeg }),
         ...(name !== undefined && { name }),
         ...(description !== undefined && { description }),
         ...(imageUrl !== undefined && { imageUrl }),
@@ -295,17 +324,19 @@ export const updateItem = async (req: Request, res: Response) => {
   }
 };
 
-// @desc    Get all restaurants owned by the current user
+// @desc    Get all restaurants owned by the current user (or all for SUPER_ADMIN)
 // @route   GET /api/restaurant/my-restaurants
 export const getMyRestaurants = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
+  const userRole = req.user?.role;
 
   if (!userId) return res.status(401).json({ message: "Unauthorized" });
 
   try {
     const restaurants = await prisma.restaurant.findMany({
-      where: { ownerId: userId },
+      where: userRole === "SUPER_ADMIN" ? {} : { ownerId: userId },
       include: { address: true },
+      orderBy: { createdAt: "desc" },
     });
 
     res.status(200).json({ success: true, data: restaurants });
@@ -313,5 +344,89 @@ export const getMyRestaurants = async (req: Request, res: Response) => {
     res
       .status(500)
       .json({ success: false, message: "Failed to fetch your restaurants" });
+  }
+};
+
+// @desc    Get single restaurant owned by current user / SUPER_ADMIN (includes approval status)
+// @route   GET /api/restaurant/owner/:id
+export const getOwnerRestaurantById = async (req: Request, res: Response) => {
+  const userId = req.user?.userId;
+  const userRole = req.user?.role;
+  const restaurantId = req.params.id as string;
+
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+  try {
+    const restaurant = await prisma.restaurant.findUnique({
+      where: { id: restaurantId },
+      include: { address: true },
+    });
+
+    if (!restaurant) {
+      return res.status(404).json({ success: false, message: "Restaurant not found" });
+    }
+
+    if (restaurant.ownerId !== userId && userRole !== "SUPER_ADMIN") {
+      return res.status(403).json({ success: false, message: "Forbidden" });
+    }
+
+    return res.status(200).json({ success: true, data: restaurant });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Failed to fetch restaurant" });
+  }
+};
+
+// @desc    Super Admin: list pending/all restaurants for approval
+// @route   GET /api/restaurant/pending
+export const getPendingRestaurants = async (_req: Request, res: Response) => {
+  try {
+    const restaurants = await prisma.restaurant.findMany({
+      where: { status: "PENDING" },
+      include: { address: true },
+      orderBy: { createdAt: "asc" },
+    });
+    return res.status(200).json({ success: true, data: restaurants });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Failed to fetch pending restaurants" });
+  }
+};
+
+// @desc    Super Admin: approve, reject, or suspend a restaurant
+// @route   PATCH /api/restaurant/:id/approval
+export const updateRestaurantApproval = async (req: Request, res: Response) => {
+  const restaurantId = req.params.id as string;
+  const validation = restaurantApprovalSchema.safeParse(req.body);
+  if (!validation.success) {
+    return res.status(400).json({
+      message: validation.error.issues[0]?.message || "Invalid approval status",
+    });
+  }
+
+  const { status } = validation.data;
+
+  try {
+    const existing = await prisma.restaurant.findUnique({
+      where: { id: restaurantId },
+    });
+
+    if (!existing) {
+      return res.status(404).json({ message: "Restaurant not found" });
+    }
+
+    const updated = await prisma.restaurant.update({
+      where: { id: restaurantId },
+      data: {
+        status,
+        isVerified: status === "APPROVED",
+      },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Restaurant status updated to ${status}`,
+      restaurant: updated,
+    });
+  } catch (error) {
+    return res.status(500).json({ message: "Failed to update restaurant approval" });
   }
 };

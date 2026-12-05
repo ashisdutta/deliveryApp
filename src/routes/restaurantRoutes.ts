@@ -6,8 +6,11 @@ import {
   deleteItem,
   toggleRestaurantStatus,
   updateItem,
+  getMyRestaurants,
+  getOwnerRestaurantById,
+  getPendingRestaurants,
+  updateRestaurantApproval,
 } from "../controllers/restaurantController.js";
-import { getMyRestaurants } from "../controllers/restaurantController.js";
 
 import { protect, restrictTo } from "../middlewares/authMiddleware.js";
 
@@ -46,13 +49,34 @@ router.patch(
   updateItem
 );
 
-router.get("/:id/items", protect, itemList);
+router.get(
+  "/pending",
+  protect,
+  restrictTo("SUPER_ADMIN"),
+  getPendingRestaurants
+);
+
+router.patch(
+  "/:id/approval",
+  protect,
+  restrictTo("SUPER_ADMIN"),
+  updateRestaurantApproval
+);
 
 router.get(
   "/my-restaurants",
   protect,
-  restrictTo("RESTAURANT_OWNER"),
+  restrictTo("RESTAURANT_OWNER", "SUPER_ADMIN"),
   getMyRestaurants
 );
+
+router.get(
+  "/owner/:id",
+  protect,
+  restrictTo("RESTAURANT_OWNER", "SUPER_ADMIN"),
+  getOwnerRestaurantById
+);
+
+router.get("/:id/items", protect, itemList);
 
 export default router;

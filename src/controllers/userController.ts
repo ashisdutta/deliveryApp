@@ -1,8 +1,10 @@
 import { type Request, type Response } from "express";
 import { prisma } from "../lib/prisma.js";
-import { addressSchema, updateAddressSchema } from "../types/types.js";
-import { protect } from "../middlewares/authMiddleware.js";
-
+import {
+  addressSchema,
+  updateAddressSchema,
+  updateUserSchema,
+} from "../types/types.js";
 import "dotenv/config";
 
 // --- Add a New Address ---
@@ -17,14 +19,35 @@ export const addAddress = async (req: Request, res: Response) => {
     });
   }
 
-  const data = validation.data;
+  const { isDefault: requestedDefault, ...addressFields } = validation.data;
 
   try {
-    const newAddress = await prisma.address.create({
-      data: {
-        ...data,
-        userId: userId, // Link the address to the logged-in user
-      } as any,
+    const newAddress = await prisma.$transaction(async (tx) => {
+      const activeCount = await tx.address.count({
+        where: { userId, isDeleted: false },
+      });
+
+      // First active address or omitted/true flag becomes the active default
+      const shouldBeDefault =
+        activeCount === 0 || requestedDefault !== false;
+
+      if (shouldBeDefault) {
+        await tx.address.updateMany({
+          where: { userId, isDeleted: false },
+          data: { isDefault: false },
+        });
+      }
+
+      return tx.address.create({
+        data: {
+          ...addressFields,
+          latitude: addressFields.latitude ?? null,
+          longitude: addressFields.longitude ?? null,
+          label: addressFields.label ?? null,
+          isDefault: shouldBeDefault,
+          userId,
+        },
+      });
     });
 
     return res.status(201).json({
@@ -43,9 +66,8 @@ export const deleteAddress = async (req: Request, res: Response) => {
   const addressId = req.params.id as string;
 
   try {
-    // 1. Security Check: Ensure they own the address before deleting
     const existingAddress = await prisma.address.findFirst({
-      where: { id: addressId, userId: userId },
+      where: { id: addressId, userId, isDeleted: false },
     });
 
     if (!existingAddress) {
@@ -54,10 +76,27 @@ export const deleteAddress = async (req: Request, res: Response) => {
         .json({ message: "Address not found or unauthorized" });
     }
 
-    // SOFT DELETE: Just flip the flag
-    await prisma.address.update({
-      where: { id: addressId },
-      data: { isDeleted: true },
+    await prisma.$transaction(async (tx) => {
+      // Soft delete and explicitly clear isDefault
+      await tx.address.update({
+        where: { id: addressId },
+        data: { isDeleted: true, isDefault: false },
+      });
+
+      // If the deleted address was default, promote the newest active address
+      if (existingAddress.isDefault) {
+        const nextAddress = await tx.address.findFirst({
+          where: { userId, isDeleted: false, id: { not: addressId } },
+          orderBy: { createdAt: "desc" },
+        });
+
+        if (nextAddress) {
+          await tx.address.update({
+            where: { id: nextAddress.id },
+            data: { isDefault: true },
+          });
+        }
+      }
     });
 
     return res.status(200).json({ message: "Address removed successfully" });
@@ -67,29 +106,107 @@ export const deleteAddress = async (req: Request, res: Response) => {
   }
 };
 
+// --- Update an Existing Address ---
+export const updateAddress = async (req: Request, res: Response) => {
+  const { userId } = req.user!;
+  const addressId = req.params.id as string;
+
+  const validation = updateAddressSchema.safeParse(req.body);
+  if (!validation.success) {
+    return res.status(400).json({
+      message: "Invalid address data",
+      errors: validation.error.format(),
+    });
+  }
+
+  try {
+    const existing = await prisma.address.findFirst({
+      where: { id: addressId, userId, isDeleted: false },
+    });
+
+    if (!existing) {
+      return res.status(404).json({ message: "Address not found" });
+    }
+
+    const { isDefault, ...fields } = validation.data;
+
+    const updated = await prisma.$transaction(async (tx) => {
+      if (isDefault === true) {
+        await tx.address.updateMany({
+          where: { userId, isDeleted: false },
+          data: { isDefault: false },
+        });
+      }
+
+      return tx.address.update({
+        where: { id: addressId },
+        data: {
+          ...(fields.street !== undefined && { street: fields.street }),
+          ...(fields.city !== undefined && { city: fields.city }),
+          ...(fields.state !== undefined && { state: fields.state }),
+          ...(fields.zipCode !== undefined && { zipCode: fields.zipCode }),
+          ...(fields.country !== undefined && { country: fields.country }),
+          ...(fields.latitude !== undefined && { latitude: fields.latitude }),
+          ...(fields.longitude !== undefined && { longitude: fields.longitude }),
+          ...(fields.label !== undefined && { label: fields.label }),
+          ...(isDefault !== undefined && { isDefault }),
+        },
+      });
+    });
+
+    return res.status(200).json({
+      message: "Address updated successfully",
+      address: updated,
+    });
+  } catch (error) {
+    console.error("Update Address Error:", error);
+    return res.status(500).json({ message: "Failed to update address" });
+  }
+};
+
 // --- Update User ---
 export const updateUser = async (req: Request, res: Response) => {
   const { userId } = req.user!;
-  const { name, phone } = req.body;
+
+  if (req.body?.phone !== undefined) {
+    const existingUser = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { phone: true },
+    });
+    const sanitizedIncoming =
+      typeof req.body.phone === "string"
+        ? req.body.phone.replace(/\D/g, "").slice(-10)
+        : "";
+    if (!existingUser || sanitizedIncoming !== existingUser.phone) {
+      return res.status(400).json({
+        message: "Phone number cannot be changed without OTP verification",
+      });
+    }
+  }
+
+  const validation = updateUserSchema.safeParse(req.body);
+  if (!validation.success) {
+    return res.status(400).json({
+      message: validation.error.issues[0]?.message || "Invalid user update data",
+    });
+  }
+
+  const { name } = validation.data;
+  if (!name) {
+    return res.status(400).json({ message: "Name is required" });
+  }
 
   try {
     const updated = await prisma.user.update({
-      where: {
-        id: userId as string,
-      },
-      data: {
-        name,
-        phone,
-      },
-      select: { id: true, name: true, phone: true },
+      where: { id: userId },
+      data: { name },
+      select: { id: true, name: true, phone: true, role: true },
     });
 
-    if (updated) {
-      return res.status(200).json({
-        msg: "Update successful",
-        user: updated,
-      });
-    }
+    return res.status(200).json({
+      msg: "Update successful",
+      user: updated,
+    });
   } catch (error) {
     console.error("Update Error:", error);
     return res.status(500).json({
@@ -99,7 +216,7 @@ export const updateUser = async (req: Request, res: Response) => {
 };
 
 // @desc    Get current user profile
-// @route   GET /api/users/me
+// @route   GET /api/user/me
 export const getUserProfile = async (req: Request, res: Response) => {
   if (!req.user) {
     res.status(401).json({ message: "Not authenticated" });
@@ -107,8 +224,17 @@ export const getUserProfile = async (req: Request, res: Response) => {
   }
 
   const user = await prisma.user.findUnique({
-    where: { id: req.user?.userId },
-    select: { id: true, name: true, phone: true, role: true },
+    where: { id: req.user.userId },
+    select: {
+      id: true,
+      name: true,
+      phone: true,
+      role: true,
+      addresses: {
+        where: { isDeleted: false },
+        select: { id: true },
+      },
+    },
   });
 
   if (!user) {
@@ -116,18 +242,30 @@ export const getUserProfile = async (req: Request, res: Response) => {
     return;
   }
 
-  res.json(user);
+  const isProfileComplete = !!(
+    user.name &&
+    user.name.trim().length > 0 &&
+    user.addresses.length > 0
+  );
+
+  res.json({
+    id: user.id,
+    name: user.name,
+    phone: user.phone,
+    role: user.role,
+    isProfileComplete,
+  });
 };
 
 // @desc    Get logged in user's addresses
-// @route   GET /api/users/addresses
+// @route   GET /api/user/addresses
 export const getMyAddresses = async (req: Request, res: Response) => {
   const { userId } = req.user!;
 
   try {
     const addresses = await prisma.address.findMany({
-      where: { userId: userId, isDeleted: false },
-      orderBy: { createdAt: "desc" }, // Shows the newest addresses first
+      where: { userId, isDeleted: false },
+      orderBy: { createdAt: "desc" },
     });
 
     return res.status(200).json(addresses);
@@ -144,16 +282,21 @@ export const setActiveAddress = async (req: Request, res: Response) => {
   const addressId = req.params.id as string;
 
   try {
-    // Execute both updates as a single atomic transaction
+    const existing = await prisma.address.findFirst({
+      where: { id: addressId, userId, isDeleted: false },
+    });
+
+    if (!existing) {
+      return res.status(404).json({ message: "Address not found" });
+    }
+
     await prisma.$transaction([
-      // 1. Remove default status from ALL of this user's addresses
       prisma.address.updateMany({
-        where: { userId: userId },
+        where: { userId, isDeleted: false },
         data: { isDefault: false },
       }),
-      // 2. Set the requested address to default
       prisma.address.update({
-        where: { id: addressId, userId: userId },
+        where: { id: addressId },
         data: { isDefault: true },
       }),
     ]);
@@ -173,23 +316,21 @@ export const getDefaultAddress = async (req: Request, res: Response) => {
   const { userId } = req.user!;
 
   try {
-    // 1. Ask Prisma for the specific default address natively
     let activeAddress = await prisma.address.findFirst({
       where: {
-        userId: userId,
+        userId,
         isDefault: true,
+        isDeleted: false,
       },
     });
 
-    // 2. Safe Fallback: If they somehow don't have a default set yet, grab their newest address
     if (!activeAddress) {
       activeAddress = await prisma.address.findFirst({
-        where: { userId: userId },
+        where: { userId, isDeleted: false },
         orderBy: { createdAt: "desc" },
       });
     }
 
-    // 3. Return a single object, NOT an array!
     return res.status(200).json(activeAddress || null);
   } catch (error) {
     console.error("Get Default Address Error:", error);
