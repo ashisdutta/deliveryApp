@@ -124,6 +124,7 @@ model Order {
   
   @@index([userId])
   @@index([restaurantId])
+  @@index([restaurantId, createdAt])
 }
 
 model OrderItem {

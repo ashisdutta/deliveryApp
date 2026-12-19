@@ -9,6 +9,7 @@ import {
   getRestaurantOrders,
   updateOrderStatus,
   getDashboardStats,
+  getRestaurantAnalytics,
   verifyPayment,
   getCustomerOrders,
   calculateOrderPrice,
@@ -34,6 +35,13 @@ router.get(
   protect,
   restrictTo("RESTAURANT_OWNER", "SUPER_ADMIN"),
   getDashboardStats
+);
+
+router.get(
+  "/restaurant/:restaurantId/analytics",
+  protect,
+  restrictTo("RESTAURANT_OWNER", "SUPER_ADMIN"),
+  getRestaurantAnalytics
 );
 
 router.post("/:id/payment-failed", protect, markPaymentFailed);

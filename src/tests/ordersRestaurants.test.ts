@@ -44,7 +44,9 @@ const mockPrisma = {
     findMany: jest.fn<any>(),
     count: jest.fn<any>(),
     update: jest.fn<any>(),
+    groupBy: jest.fn<any>(),
   },
+  $queryRaw: jest.fn<any>(),
   $transaction: jest.fn<any>(async (arg: any) => {
     if (typeof arg === "function") return arg(mockPrisma);
     return Promise.all(arg);
@@ -425,5 +427,142 @@ describe("Orders, Payments, Restaurants & Discovery Fixes", () => {
       expect(res.body.address.city).toBe("Guwahati");
     });
   });
-});
 
+  describe("Restaurant Analytics", () => {
+    const analyticsPath = (from: string, to: string) =>
+      `/api/order/restaurant/${validRestaurantId}/analytics?from=${from}&to=${to}`;
+
+    it("aggregates summary, zero-fills the daily trend and uses IST day bounds", async () => {
+      mockPrisma.restaurant.findUnique.mockResolvedValue({
+        id: validRestaurantId,
+        ownerId: "owner-1",
+      });
+      mockPrisma.order.groupBy
+        .mockResolvedValueOnce([
+          { status: "DELIVERED", _count: { _all: 3 }, _sum: { totalAmount: 900 } },
+          { status: "CANCELLED", _count: { _all: 1 }, _sum: { totalAmount: 200 } },
+        ])
+        .mockResolvedValueOnce([
+          { status: "DELIVERED", _count: { _all: 2 }, _sum: { totalAmount: 500 } },
+        ]);
+      mockPrisma.$queryRaw
+        .mockResolvedValueOnce([{ bucket: "2026-12-02", orders: 4, sales: 900 }])
+        .mockResolvedValueOnce([
+          { id: "m-1", name: "Biryani", qty: 5, revenue: 1250 },
+        ]);
+
+      const res = await dispatchRequest(app, {
+        method: "GET",
+        path: analyticsPath("2026-12-01", "2026-12-03"),
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.unit).toBe("day");
+      expect(res.body.summary).toEqual({
+        totalOrders: 4,
+        cancelledOrders: 1,
+        netSales: 900,
+        avgOrderValue: 300,
+      });
+      expect(res.body.trend).toEqual([
+        { bucket: "2026-12-01", orders: 0, sales: 0 },
+        { bucket: "2026-12-02", orders: 4, sales: 900 },
+        { bucket: "2026-12-03", orders: 0, sales: 0 },
+      ]);
+      expect(res.body.topItems[0].name).toBe("Biryani");
+      expect(res.body.statusBreakdown).toEqual({ DELIVERED: 3, CANCELLED: 1 });
+
+      const where = (mockPrisma.order.groupBy.mock.calls[0] as any[])[0].where;
+      expect(where.restaurantId).toBe(validRestaurantId);
+      expect(where.createdAt.gte.toISOString()).toBe("2026-11-30T18:30:00.000Z");
+      expect(where.createdAt.lt.toISOString()).toBe("2026-12-03T18:30:00.000Z");
+
+      // Previous period = the 3 days right before (28 Nov – 30 Nov IST)
+      expect(res.body.previousSummary).toEqual({
+        totalOrders: 2,
+        cancelledOrders: 0,
+        netSales: 500,
+        avgOrderValue: 250,
+      });
+      const prevWhere = (mockPrisma.order.groupBy.mock.calls[1] as any[])[0].where;
+      expect(prevWhere.createdAt.gte.toISOString()).toBe("2026-11-27T18:30:00.000Z");
+      expect(prevWhere.createdAt.lt.toISOString()).toBe("2026-11-30T18:30:00.000Z");
+    });
+
+    it("returns 24 hourly buckets for a single day and 0 avg with no orders", async () => {
+      mockPrisma.restaurant.findUnique.mockResolvedValue({
+        id: validRestaurantId,
+        ownerId: "owner-1",
+      });
+      mockPrisma.order.groupBy.mockResolvedValue([]);
+      mockPrisma.$queryRaw.mockResolvedValue([]);
+
+      const res = await dispatchRequest(app, {
+        method: "GET",
+        path: analyticsPath("2026-12-19", "2026-12-19"),
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.unit).toBe("hour");
+      expect(res.body.trend).toHaveLength(24);
+      expect(res.body.trend[0].bucket).toBe("2026-12-19 00");
+      expect(res.body.summary.avgOrderValue).toBe(0);
+    });
+
+    it("returns monthly buckets for ranges over 31 days", async () => {
+      mockPrisma.restaurant.findUnique.mockResolvedValue({
+        id: validRestaurantId,
+        ownerId: "owner-1",
+      });
+      mockPrisma.order.groupBy.mockResolvedValue([]);
+      mockPrisma.$queryRaw.mockResolvedValue([]);
+
+      const res = await dispatchRequest(app, {
+        method: "GET",
+        path: analyticsPath("2026-11-15", "2027-01-10"),
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+
+      expect(res.body.unit).toBe("month");
+      expect(res.body.trend.map((t: any) => t.bucket)).toEqual([
+        "2026-11",
+        "2026-12",
+        "2027-01",
+      ]);
+    });
+
+    it.each([
+      ["2026-12-05", "2026-12-01"], // from after to
+      ["2026-02-31", "2026-03-01"], // impossible date
+      ["2025-01-01", "2026-12-31"], // over 366 days
+      ["yesterday", "today"],
+    ])("rejects invalid range from=%s to=%s with 400", async (from, to) => {
+      const res = await dispatchRequest(app, {
+        method: "GET",
+        path: analyticsPath(from, to),
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+
+      expect(res.statusCode).toBe(400);
+      expect(mockPrisma.order.groupBy).not.toHaveBeenCalled();
+    });
+
+    it("rejects an owner who does not own the restaurant (403)", async () => {
+      mockPrisma.restaurant.findUnique.mockResolvedValue({
+        id: validRestaurantId,
+        ownerId: "someone-else",
+      });
+
+      const res = await dispatchRequest(app, {
+        method: "GET",
+        path: analyticsPath("2026-12-01", "2026-12-03"),
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+
+      expect(res.statusCode).toBe(403);
+      expect(mockPrisma.order.groupBy).not.toHaveBeenCalled();
+    });
+  });
+});

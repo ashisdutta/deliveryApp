@@ -2,6 +2,13 @@ import { type Request, type Response } from "express";
 import { orderSchema } from "../types/types.js";
 import { prisma } from "../lib/prisma.js";
 import { priceCalculator } from "../lib/priceCalculator.js";
+import {
+  PAID_OR_COD_FILTER,
+  getOrderAnalytics,
+  istDayStart,
+  istToday,
+  parseDateRange,
+} from "../lib/orderAnalytics.js";
 import { OrderStatus } from "@prisma/client";
 import Razorpay from "razorpay";
 import crypto from "crypto";
@@ -22,13 +29,6 @@ function getRazorpay(): Razorpay {
   }
   return razorpayInstance;
 }
-
-const PAID_OR_COD_FILTER = {
-  OR: [
-    { paymentMethod: "COD" },
-    { paymentStatus: { in: ["PAID", "REFUNDED", "REFUND_PENDING"] } },
-  ],
-};
 
 const ALLOWED_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   [OrderStatus.PENDING]: [
@@ -488,8 +488,7 @@ export const getDashboardStats = async (req: Request, res: Response) => {
         .json({ message: "You do not own this restaurant" });
     }
 
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
+    const startOfToday = istDayStart(istToday());
 
     const todaysOrders = await prisma.order.findMany({
       where: {
@@ -519,6 +518,44 @@ export const getDashboardStats = async (req: Request, res: Response) => {
     });
   } catch (error) {
     return res.status(500).json({ message: "Failed to fetch dashboard stats" });
+  }
+};
+
+// @desc    Sales analytics for a date range (Owner / Super Admin)
+// @route   GET /api/order/restaurant/:restaurantId/analytics?from=YYYY-MM-DD&to=YYYY-MM-DD
+export const getRestaurantAnalytics = async (req: Request, res: Response) => {
+  const userId = req.user?.userId;
+  const userRole = req.user?.role;
+  const restaurantId = req.params.restaurantId as string;
+
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+  const range = parseDateRange(req.query.from, req.query.to);
+  if (!range) {
+    return res.status(400).json({
+      message:
+        "Invalid date range. Send from and to as YYYY-MM-DD, at most 366 days apart.",
+    });
+  }
+
+  try {
+    const restaurant = await prisma.restaurant.findUnique({
+      where: { id: restaurantId },
+    });
+    if (
+      !restaurant ||
+      (restaurant.ownerId !== userId && userRole !== "SUPER_ADMIN")
+    ) {
+      return res
+        .status(403)
+        .json({ message: "You do not own this restaurant" });
+    }
+
+    const analytics = await getOrderAnalytics(range, restaurantId);
+    return res.status(200).json({ success: true, ...analytics });
+  } catch (error) {
+    console.error("Analytics error:", error);
+    return res.status(500).json({ message: "Failed to fetch analytics" });
   }
 };
 
