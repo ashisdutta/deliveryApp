@@ -8,10 +8,18 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 4000;
 
-// 1. Enable Global CORS for local dev testing
+app.set("trust proxy", 1);
+
+const allowedOrigins = process.env.CORS_ORIGIN
+  ? process.env.CORS_ORIGIN.split(",").map((o) => o.trim()).filter(Boolean)
+  : null;
+
+// Restrict CORS in production unless explicit origins are configured
 app.use(
   cors({
-    origin: "*",
+    origin:
+      allowedOrigins ??
+      (process.env.NODE_ENV === "production" ? false : "*"),
     methods: ["GET", "POST", "PUT", "DELETE", "PATCH"],
     allowedHeaders: ["Content-Type", "Authorization"],
   })

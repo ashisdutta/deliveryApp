@@ -10,6 +10,8 @@ import {
   getOwnerRestaurantById,
   getPendingRestaurants,
   updateRestaurantApproval,
+  resubmitRestaurant,
+  submitRestaurantDocument,
 } from "../controllers/restaurantController.js";
 
 import { protect, restrictTo } from "../middlewares/authMiddleware.js";
@@ -77,6 +79,25 @@ router.get(
   getOwnerRestaurantById
 );
 
-router.get("/:id/items", protect, itemList);
+router.patch(
+  "/:id/resubmit",
+  protect,
+  restrictTo("RESTAURANT_OWNER", "SUPER_ADMIN"),
+  resubmitRestaurant
+);
+
+router.post(
+  "/:id/documents",
+  protect,
+  restrictTo("RESTAURANT_OWNER", "SUPER_ADMIN"),
+  submitRestaurantDocument
+);
+
+router.get(
+  "/:id/items",
+  protect,
+  restrictTo("RESTAURANT_OWNER", "SUPER_ADMIN"),
+  itemList
+);
 
 export default router;

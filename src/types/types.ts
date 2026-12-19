@@ -101,6 +101,31 @@ export const restaurantApprovalSchema = z.object({
   status: z.enum(["APPROVED", "REJECTED", "SUSPENDED"]),
 });
 
+export const resubmitRestaurantSchema = z
+  .object({
+    name: z.string().trim().min(1, "Restaurant name is required").optional(),
+    description: z.string().optional(),
+    street: z.string().trim().min(1, "Street is required").optional(),
+    city: z.string().trim().min(1, "City is required").optional(),
+    state: z.string().trim().min(1, "State is required").optional(),
+    zipCode: z.string().trim().min(1, "Zip code is required").optional(),
+    latitude: z.number().min(-90).max(90).optional(),
+    longitude: z.number().min(-180).max(180).optional(),
+    imageUrl: z.url("Invalid image URL").optional().or(z.literal("")),
+  })
+  .refine(
+    (data) =>
+      !(
+        data.latitude !== undefined &&
+        data.longitude !== undefined &&
+        data.latitude === 0 &&
+        data.longitude === 0
+      ),
+    {
+      message: "Valid restaurant coordinates are required",
+    }
+  );
+
 // --- TypeScript Type Exports ---
 
 export type UpdateUserInput = z.infer<typeof updateUserSchema>;

@@ -400,7 +400,12 @@ describe("Orders, Payments, Restaurants & Discovery Fixes", () => {
       expect(res.statusCode).toBe(200);
       expect(res.body.items[0].restaurantName).toBe("Bistro One");
       expect(mockPrisma.menuItem.findMany).toHaveBeenCalledWith({
-        where: { restaurantId: "rest-1", isDeleted: false, isAvailable: true },
+        where: {
+          restaurantId: "rest-1",
+          isDeleted: false,
+          isAvailable: true,
+          moderationStatus: "ACTIVE",
+        },
         orderBy: { name: "asc" },
       });
     });

@@ -5,7 +5,9 @@ import {
   addItemSchema,
   updateItemSchema,
   restaurantApprovalSchema,
+  resubmitRestaurantSchema,
 } from "../types/types.js";
+import { submitRestaurantDocumentSchema } from "../types/adminTypes.js";
 import { ItemCategory } from "@prisma/client";
 
 export const addRestaurant = async (req: Request, res: Response) => {
@@ -62,9 +64,7 @@ export const addRestaurant = async (req: Request, res: Response) => {
       .status(201)
       .json({ message: "Restaurant created successfully", newRestaurant });
   } catch (error) {
-    if (error instanceof Error) {
-      return res.status(400).json({ message: error.message });
-    }
+    console.error("Add restaurant error:", error);
     return res.status(500).json({ message: "Failed to create restaurant" });
   }
 };
@@ -109,6 +109,12 @@ export const addItem = async (req: Request, res: Response) => {
         .json({ message: "You do not own this restaurant" });
     }
 
+    if (restaurant.status === "SUSPENDED" && userRole !== "SUPER_ADMIN") {
+      return res.status(403).json({
+        message: "Cannot change open status while restaurant is suspended",
+      });
+    }
+
     const newItem = await prisma.menuItem.create({
       data: {
         name,
@@ -126,9 +132,7 @@ export const addItem = async (req: Request, res: Response) => {
       .status(201)
       .json({ message: "Item created successfully", newItem });
   } catch (error) {
-    if (error instanceof Error) {
-      return res.status(400).json({ message: error.message });
-    }
+    console.error("Add item error:", error);
     return res.status(500).json({ message: "Failed to create Item" });
   }
 };
@@ -178,14 +182,28 @@ export const deleteItem = async (req: Request, res: Response) => {
  */
 export const itemList = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
+  const userRole = req.user?.role;
   if (!userId) {
     return res.status(401).json({ message: "Unauthorized" });
   }
 
-  const restaurantId = req.params.id;
+  const restaurantId = req.params.id as string;
   const categoryQuery = req.query.category as string | undefined;
 
   try {
+    const restaurant = await prisma.restaurant.findUnique({
+      where: { id: restaurantId },
+      select: { id: true, ownerId: true },
+    });
+
+    if (!restaurant) {
+      return res.status(404).json({ message: "Restaurant not found" });
+    }
+
+    if (restaurant.ownerId !== userId && userRole !== "SUPER_ADMIN") {
+      return res.status(403).json({ message: "You do not own this restaurant" });
+    }
+
     const filter: any = {
       restaurantId: restaurantId,
       isDeleted: false,
@@ -249,6 +267,12 @@ export const toggleRestaurantStatus = async (req: Request, res: Response) => {
         .json({ message: "You do not own this restaurant" });
     }
 
+    if (restaurant.status === "SUSPENDED" && userRole !== "SUPER_ADMIN") {
+      return res.status(403).json({
+        message: "Cannot change open status while restaurant is suspended",
+      });
+    }
+
     const updatedRestaurant = await prisma.restaurant.update({
       where: { id: restaurantId },
       data: { isOpen: !restaurant.isOpen },
@@ -300,6 +324,17 @@ export const updateItem = async (req: Request, res: Response) => {
       return res
         .status(403)
         .json({ message: "Item not found or you don't have permission" });
+    }
+
+    if (
+      existingItem.moderationStatus === "DISABLED" &&
+      isAvailable !== undefined &&
+      userRole !== "SUPER_ADMIN"
+    ) {
+      return res.status(403).json({
+        message:
+          "This menu item has been disabled by an administrator and its availability cannot be changed",
+      });
     }
 
     const updatedItem = await prisma.menuItem.update({
@@ -428,5 +463,174 @@ export const updateRestaurantApproval = async (req: Request, res: Response) => {
     });
   } catch (error) {
     return res.status(500).json({ message: "Failed to update restaurant approval" });
+  }
+};
+
+// @desc    Owner: correct information and resubmit a REJECTED restaurant for review
+// @route   PATCH /api/restaurant/:id/resubmit
+export const resubmitRestaurant = async (req: Request, res: Response) => {
+  const userId = req.user?.userId;
+  const userRole = req.user?.role;
+  const restaurantId = req.params.id as string;
+
+  if (!userId) {
+    return res.status(401).json({ message: "Unauthorized" });
+  }
+
+  const validation = resubmitRestaurantSchema.safeParse(req.body ?? {});
+  if (!validation.success) {
+    return res.status(400).json({
+      message: validation.error.issues[0]?.message || "Invalid inputs",
+      errors: validation.error.issues,
+    });
+  }
+
+  try {
+    const existing = await prisma.restaurant.findUnique({
+      where: { id: restaurantId },
+      include: { address: true },
+    });
+
+    if (!existing) {
+      return res.status(404).json({ message: "Restaurant not found" });
+    }
+
+    if (existing.ownerId !== userId && userRole !== "SUPER_ADMIN") {
+      return res.status(403).json({ message: "You do not own this restaurant" });
+    }
+
+    if (existing.status !== "REJECTED") {
+      return res.status(400).json({
+        message: `Only REJECTED restaurants can be resubmitted (current status: ${existing.status})`,
+      });
+    }
+
+    const d = validation.data;
+    const hasAddressUpdates =
+      d.street !== undefined ||
+      d.city !== undefined ||
+      d.state !== undefined ||
+      d.zipCode !== undefined ||
+      d.latitude !== undefined ||
+      d.longitude !== undefined;
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const restaurant = await tx.restaurant.update({
+        where: { id: restaurantId },
+        data: {
+          ...(d.name !== undefined && { name: d.name }),
+          ...(d.description !== undefined && { description: d.description }),
+          ...(d.imageUrl !== undefined && { imageUrl: d.imageUrl || null }),
+          status: "PENDING",
+          isVerified: false,
+          rejectionReason: null,
+          ...(hasAddressUpdates && existing.address
+            ? {
+                address: {
+                  update: {
+                    ...(d.street !== undefined && { street: d.street }),
+                    ...(d.city !== undefined && { city: d.city }),
+                    ...(d.state !== undefined && { state: d.state }),
+                    ...(d.zipCode !== undefined && { zipCode: d.zipCode }),
+                    ...(d.latitude !== undefined && { latitude: d.latitude }),
+                    ...(d.longitude !== undefined && { longitude: d.longitude }),
+                  },
+                },
+              }
+            : {}),
+        },
+        include: { address: true },
+      });
+
+      await tx.restaurantStatusHistory.create({
+        data: {
+          restaurantId,
+          previousStatus: "REJECTED",
+          newStatus: "PENDING",
+          reason: "Resubmitted by owner",
+          changedBy: userId,
+        },
+      });
+
+      return restaurant;
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Restaurant resubmitted for approval",
+      restaurant: updated,
+    });
+  } catch (error) {
+    console.error("Resubmit restaurant error:", error);
+    return res.status(500).json({ message: "Failed to resubmit restaurant" });
+  }
+};
+
+// @desc    Owner: submit or resubmit a private verification document reference
+// @route   POST /api/restaurant/:id/documents
+export const submitRestaurantDocument = async (req: Request, res: Response) => {
+  const userId = req.user?.userId;
+  const userRole = req.user?.role;
+  const restaurantId = req.params.id as string;
+
+  if (!userId) {
+    return res.status(401).json({ message: "Unauthorized" });
+  }
+
+  const validation = submitRestaurantDocumentSchema.safeParse(req.body);
+  if (!validation.success) {
+    return res.status(400).json({
+      message: validation.error.issues[0]?.message || "Invalid document data",
+      errors: validation.error.issues,
+    });
+  }
+
+  try {
+    const restaurant = await prisma.restaurant.findUnique({
+      where: { id: restaurantId },
+      select: { id: true, ownerId: true },
+    });
+
+    if (!restaurant) {
+      return res.status(404).json({ message: "Restaurant not found" });
+    }
+
+    if (restaurant.ownerId !== userId && userRole !== "SUPER_ADMIN") {
+      return res.status(403).json({ message: "You do not own this restaurant" });
+    }
+
+    const { documentType, documentReference } = validation.data;
+    const existing = await prisma.restaurantDocument.findFirst({
+      where: { restaurantId, documentType },
+      orderBy: { createdAt: "desc" },
+    });
+
+    const document = existing
+      ? await prisma.restaurantDocument.update({
+          where: { id: existing.id },
+          data: {
+            documentReference,
+            reviewStatus: "PENDING",
+            reviewReason: null,
+            reviewedBy: null,
+            reviewedAt: null,
+          },
+        })
+      : await prisma.restaurantDocument.create({
+          data: {
+            restaurantId,
+            documentType,
+            documentReference,
+          },
+        });
+
+    return res.status(existing ? 200 : 201).json({
+      success: true,
+      message: "Verification document submitted",
+      document,
+    });
+  } catch (error) {
+    console.error("Submit restaurant document error:", error);
+    return res.status(500).json({ message: "Failed to submit document" });
   }
 };

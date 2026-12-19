@@ -1,5 +1,6 @@
 import { type Request, type Response } from "express";
 import { prisma } from "../lib/prisma.js";
+import { recordAuditLog } from "../services/admin/auditService.js";
 
 // ─── Request Types ────────────────────────────────────────────────────────────
 
@@ -137,8 +138,22 @@ export const addDeliverySlab = async (req: Request, res: Response) => {
       });
     }
 
-    const slab = await prisma.deliverySlab.create({
-      data: { minDistance: min, maxDistance: max, price: p },
+    const slab = await prisma.$transaction(async (tx) => {
+      const created = await tx.deliverySlab.create({
+        data: { minDistance: min, maxDistance: max, price: p },
+      });
+
+      if (req.user?.userId) {
+        await recordAuditLog(tx, {
+          adminId: req.user.userId,
+          action: "DELIVERY_SLAB_CREATED",
+          resourceType: "DELIVERY_SLAB",
+          resourceId: created.id,
+          newValue: { minDistance: min, maxDistance: max, price: p },
+        });
+      }
+
+      return created;
     });
 
     return res.status(201).json({
@@ -223,9 +238,32 @@ export const updateDeliverySlab = async (
     if (maxDistance !== undefined) updateData.maxDistance = max;
     if (price !== undefined) updateData.price = p;
 
-    const updatedSlab = await prisma.deliverySlab.update({
-      where: { id },
-      data: updateData,
+    const updatedSlab = await prisma.$transaction(async (tx) => {
+      const updated = await tx.deliverySlab.update({
+        where: { id },
+        data: updateData,
+      });
+
+      if (req.user?.userId) {
+        await recordAuditLog(tx, {
+          adminId: req.user.userId,
+          action: "DELIVERY_SLAB_UPDATED",
+          resourceType: "DELIVERY_SLAB",
+          resourceId: id,
+          previousValue: {
+            minDistance: existing.minDistance,
+            maxDistance: existing.maxDistance,
+            price: existing.price,
+          },
+          newValue: {
+            minDistance: updated.minDistance,
+            maxDistance: updated.maxDistance,
+            price: updated.price,
+          },
+        });
+      }
+
+      return updated;
     });
 
     return res.status(200).json({
@@ -262,7 +300,23 @@ export const deleteDeliverySlab = async (
       });
     }
 
-    await prisma.deliverySlab.delete({ where: { id } });
+    await prisma.$transaction(async (tx) => {
+      await tx.deliverySlab.delete({ where: { id } });
+
+      if (req.user?.userId) {
+        await recordAuditLog(tx, {
+          adminId: req.user.userId,
+          action: "DELIVERY_SLAB_DELETED",
+          resourceType: "DELIVERY_SLAB",
+          resourceId: id,
+          previousValue: {
+            minDistance: existing.minDistance,
+            maxDistance: existing.maxDistance,
+            price: existing.price,
+          },
+        });
+      }
+    });
 
     return res.status(200).json({
       success: true,

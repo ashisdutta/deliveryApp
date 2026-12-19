@@ -7,14 +7,15 @@ datasource db {
 }
 
 model User {
-  id        String    @id @default(uuid())
-  name      String?
-  phone     String    @unique
-  role      Role      @default(CUSTOMER)
-  addresses Address[] // A user can have multiple saved addresses
-  orders    Order[]   // A user's order history
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
+  id           String    @id @default(uuid())
+  name         String?
+  phone        String    @unique
+  role         Role      @default(CUSTOMER)
+  tokenVersion Int       @default(0)
+  addresses    Address[] // A user can have multiple saved addresses
+  orders       Order[]   // A user's order history
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
 }
 
 enum Role {
@@ -37,16 +38,24 @@ model Restaurant {
   offer       String?        // e.g., "50% OFF up to ₹100" or null
   badge       String         @default("Brunch fave")
   // The User who manages this restaurant (Role should be RESTAURANT_OWNER)
-  ownerId     String     
+  ownerId          String     
   
-  address     Address?   // 1-to-1 relationship with the Address model
-  isVerified  Boolean  @default(false) // <--- New Field
-  status      ApprovalStatus @default(PENDING)
-  menuItems   MenuItem[]
-  orders      Order[]
-  createdAt   DateTime   @default(now())
-  updatedAt   DateTime   @updatedAt
+  address          Address?   // 1-to-1 relationship with the Address model
+  isVerified       Boolean  @default(false) // <--- New Field
+  status           ApprovalStatus @default(PENDING)
+  reviewedBy       String?
+  reviewedAt       DateTime?
+  rejectionReason  String?
+  suspensionReason String?
+  menuItems        MenuItem[]
+  orders           Order[]
+  statusHistory    RestaurantStatusHistory[]
+  documents        RestaurantDocument[]
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
   @@index([ownerId])
+  @@index([status])
+  @@index([createdAt])
 }
 
 enum ApprovalStatus {
@@ -82,20 +91,85 @@ model Address {
 
 // --- MENU MANAGEMENT ---
 model MenuItem {
-  id           String      @id @default(uuid())
-  name         String
-  description  String?
-  price        Float
-  isAvailable  Boolean     @default(true)
-  isVeg        Boolean     @default(true)
-  imageUrl     String?
-  isDeleted Boolean @default(false)
-  category     ItemCategory @default(OTHERS)
-  restaurantId String
-  restaurant   Restaurant  @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
-  orderItems   OrderItem[]
+  id               String               @id @default(uuid())
+  name             String
+  description      String?
+  price            Float
+  isAvailable      Boolean              @default(true)
+  isVeg            Boolean              @default(true)
+  imageUrl         String?
+  isDeleted        Boolean              @default(false)
+  moderationStatus MenuModerationStatus @default(ACTIVE)
+  moderationReason String?
+  moderatedBy      String?
+  moderatedAt      DateTime?
+  category         ItemCategory         @default(OTHERS)
+  restaurantId     String
+  restaurant       Restaurant           @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  orderItems       OrderItem[]
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @default(now()) @updatedAt
 
   @@index([restaurantId])
+  @@index([moderationStatus])
+}
+
+enum MenuModerationStatus {
+  ACTIVE
+  DISABLED
+}
+
+enum DocumentReviewStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model RestaurantStatusHistory {
+  id             String         @id @default(uuid())
+  restaurantId   String
+  restaurant     Restaurant     @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  previousStatus ApprovalStatus
+  newStatus      ApprovalStatus
+  reason         String?
+  changedBy      String
+  createdAt      DateTime       @default(now())
+
+  @@index([restaurantId, createdAt])
+}
+
+model RestaurantDocument {
+  id                String               @id @default(uuid())
+  restaurantId      String
+  restaurant        Restaurant           @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  documentType      String
+  documentReference String
+  reviewStatus      DocumentReviewStatus @default(PENDING)
+  reviewReason      String?
+  reviewedBy        String?
+  reviewedAt        DateTime?
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+
+  @@index([restaurantId])
+  @@index([reviewStatus])
+}
+
+model AdminAuditLog {
+  id           String   @id @default(uuid())
+  adminId      String
+  action       String
+  resourceType String
+  resourceId   String
+  previousValue Json?
+  newValue     Json?
+  reason       String?
+  createdAt    DateTime @default(now())
+
+  @@index([adminId])
+  @@index([action])
+  @@index([resourceType, resourceId])
+  @@index([createdAt])
 }
 
 // --- ORDER PROCESSING ---

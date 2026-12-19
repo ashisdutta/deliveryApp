@@ -85,6 +85,7 @@ export const getRestaurantById = async (req: Request, res: Response) => {
           where: {
             isDeleted: false,
             isAvailable: true,
+            moderationStatus: "ACTIVE",
           },
         },
       },
@@ -150,6 +151,7 @@ export const searchMenu = async (req: Request, res: Response) => {
           ],
           isDeleted: false,
           isAvailable: true,
+          moderationStatus: "ACTIVE",
           restaurant: restaurantFilter,
         },
         include: {
@@ -184,6 +186,7 @@ export const getPopularItems = async (req: Request, res: Response) => {
       where: {
         isAvailable: true,
         isDeleted: false,
+        moderationStatus: "ACTIVE",
         restaurant: {
           isOpen: true,
           isVerified: true,
@@ -245,6 +248,7 @@ export const getCategoryItems = async (req: Request, res: Response) => {
         WHERE m."category" = ${category}::"ItemCategory"
           AND m."isDeleted" = false
           AND m."isAvailable" = true
+          AND m."moderationStatus" = 'ACTIVE'
           AND r."isOpen" = true
           AND r."isVerified" = true
           AND r."status" = 'APPROVED'
@@ -260,6 +264,7 @@ export const getCategoryItems = async (req: Request, res: Response) => {
         WHERE m."category" = ${category}::"ItemCategory"
           AND m."isDeleted" = false
           AND m."isAvailable" = true
+          AND m."moderationStatus" = 'ACTIVE'
           AND r."isOpen" = true
           AND r."isVerified" = true
           AND r."status" = 'APPROVED'
@@ -333,6 +338,7 @@ export const getRestaurantMenu = async (req: Request, res: Response) => {
         restaurantId: restaurantId as string,
         isDeleted: false,
         isAvailable: true,
+        moderationStatus: "ACTIVE",
       },
       orderBy: {
         name: "asc",

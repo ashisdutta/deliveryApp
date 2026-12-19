@@ -6,6 +6,7 @@ import orderRouter from "./orderRoutes.js";
 import deliverySlabRouter from "./deliveryPriceSlabRoutes.js";
 import customerRouter from "./customerRoutes.js";
 import uploadRouter from "./uploadRoutes.js";
+import adminRouter from "./adminRoutes.js";
 
 const router = express.Router();
 
@@ -20,5 +21,6 @@ router.use("/customer", customerRouter);
 router.use("/order", orderRouter);
 router.use("/slab", deliverySlabRouter);
 router.use("/upload", uploadRouter);
+router.use("/admin", adminRouter);
 
 export default router;

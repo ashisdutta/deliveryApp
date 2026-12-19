@@ -47,6 +47,7 @@ export const priceCalculator = async (
         restaurantId,
         isDeleted: false,
         isAvailable: true,
+        moderationStatus: "ACTIVE",
       },
     }),
     prisma.restaurant.findUnique({

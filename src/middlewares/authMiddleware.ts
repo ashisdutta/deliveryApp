@@ -2,6 +2,7 @@ import { type Request, type Response, type NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import { type JwtPayload } from "../types/definitions.js";
 import { getJwtSecret } from "../lib/authConfig.js";
+import { prisma } from "../lib/prisma.js";
 
 export const protect = (req: Request, res: Response, next: NextFunction) => {
   let token;
@@ -43,4 +44,52 @@ export const restrictTo = (...allowedRoles: string[]) => {
     }
     next();
   };
+};
+
+/**
+ * Verifies against the database that the authenticated user still exists,
+ * has an unrevoked session (matching tokenVersion), and currently holds SUPER_ADMIN role.
+ */
+export const requireSuperAdmin = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  if (!req.user) {
+    res.status(401).json({ message: "Not authorized, authentication required" });
+    return;
+  }
+
+  try {
+    const dbUser = await prisma.user.findUnique({
+      where: { id: req.user.userId },
+      select: { id: true, role: true, tokenVersion: true },
+    });
+
+    if (!dbUser) {
+      res.status(401).json({ message: "Not authorized, account not found" });
+      return;
+    }
+
+    if (
+      req.user.tokenVersion === undefined ||
+      req.user.tokenVersion !== dbUser.tokenVersion
+    ) {
+      res.status(401).json({ message: "Not authorized, session expired or revoked" });
+      return;
+    }
+
+    if (dbUser.role !== "SUPER_ADMIN") {
+      res.status(403).json({
+        message: "Forbidden: SUPER_ADMIN access required",
+      });
+      return;
+    }
+
+    req.user.role = dbUser.role;
+    next();
+  } catch (error) {
+    console.error("Admin Auth Verification Error:", error);
+    res.status(500).json({ message: "Authentication verification failed" });
+  }
 };

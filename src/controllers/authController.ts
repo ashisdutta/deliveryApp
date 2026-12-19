@@ -25,6 +25,11 @@ export const sendOtp = async (req: Request, res: Response) => {
   }
 
   try {
+    if (process.env.NODE_ENV === "production") {
+      return res.status(503).json({
+        message: "OTP provider is not configured for production",
+      });
+    }
     // TODO: Integrate separate WhatsApp OTP service here
     console.log(`[MOCK WHATSAPP OTP] OTP sent to ${sanitizedPhone}: ${DEV_OTP}`);
 
@@ -54,6 +59,12 @@ export const verifyOtp = async (req: Request, res: Response) => {
     if (sanitizedPhone.length !== 10) {
       return res.status(400).json({
         message: "Invalid phone number format. Please provide a 10-digit number.",
+      });
+    }
+
+    if (process.env.NODE_ENV === "production") {
+      return res.status(503).json({
+        message: "Mock OTP authentication is disabled in production",
       });
     }
 
@@ -92,7 +103,7 @@ export const verifyOtp = async (req: Request, res: Response) => {
 
     // 3. Generate secure application access session parameters
     const token = jwt.sign(
-      { userId: user.id, role: user.role },
+      { userId: user.id, role: user.role, tokenVersion: user.tokenVersion ?? 0 },
       getJwtSecret(),
       { expiresIn: "30d" }
     );
@@ -121,6 +132,23 @@ export const verifyOtp = async (req: Request, res: Response) => {
   }
 };
 
-export const logout = (_req: Request, res: Response) => {
+export const logout = async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    const token = authHeader.split(" ")[1];
+    if (token) {
+      try {
+        const decoded = jwt.verify(token, getJwtSecret()) as { userId?: string };
+        if (decoded.userId) {
+          await prisma.user.update({
+            where: { id: decoded.userId },
+            data: { tokenVersion: { increment: 1 } },
+          });
+        }
+      } catch {
+        // Ignore invalid/expired tokens on logout
+      }
+    }
+  }
   res.json({ message: "Logged out successfully" });
 };
